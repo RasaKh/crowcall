@@ -263,7 +263,7 @@ GEOM = {m: geom_for(m, M.COMPACT) for m in MODES}
 
 
 def station_id(callsign: str) -> int:
-    return zlib.crc32(callsign.strip().upper().encode()) & 0xFFFF
+    return (zlib.crc32(callsign.strip().upper().encode()) & 0xFFFF) or 1
 
 
 def _call8(callsign: str) -> bytes:

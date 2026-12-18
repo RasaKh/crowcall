@@ -1,5 +1,7 @@
 .PHONY: all build submodules clean test
 
+PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
+
 all: build
 
 submodules:
@@ -15,6 +17,10 @@ clean:
 	$(MAKE) -C vendor/disorders clean
 
 test: build
-	python3 tests/test_unit.py
-	python3 tests/test_transport.py
-	python3 tests/test_e2e.py
+	$(PYTHON) test_audit.py
+	$(PYTHON) test_smoke.py
+	$(PYTHON) test_data.py
+	$(PYTHON) test_regressions.py
+	$(PYTHON) test_handover.py
+	$(PYTHON) test_transport.py
+	$(PYTHON) test_integration.py

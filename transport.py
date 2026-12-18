@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import heapq
 import itertools
+import math
 import queue
 import random
 import socket
@@ -40,6 +41,39 @@ import time
 # the file mode carries 1536 B. This cap was 512 and silently rejected every
 # bulk burst the moment mode selection went in.
 MAX_PACKET = 4096
+
+
+_IMPAIR_BOUNDS = {
+    "loss_pct": ("float", 0.0, 100.0),
+    "fade_prob": ("float", 0.0, 1.0),
+    "fade_ms": ("int", 0, 30000),
+    "delay_ms": ("int", 0, 5000),
+    "jitter_ms": ("int", 0, 5000),
+}
+
+
+def _parse_bool(v) -> bool:
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and v in (0, 1):
+        return bool(v)
+    if isinstance(v, str) and v.strip().lower() in ("true", "false"):
+        return v.strip().lower() == "true"
+    raise ValueError("expected boolean")
+
+
+def _parse_bounded(v, kind: str, lo, hi, name: str):
+    if isinstance(v, bool):
+        raise ValueError(f"{name} must be numeric")
+    try:
+        f = float(v)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be numeric") from exc
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be finite")
+    if kind == "int":
+        return max(lo, min(hi, int(round(f))))
+    return max(lo, min(hi, f))
 
 
 class Impairments:
@@ -54,10 +88,17 @@ class Impairments:
         self._lock = threading.Lock()
 
     def update(self, **kw):
+        parsed = {}
         for k, v in kw.items():
-            if hasattr(self, k) and not k.startswith("_"):
-                setattr(self, k, type(getattr(self, k))(v)
-                        if not isinstance(getattr(self, k), bool) else bool(v))
+            if k.startswith("_") or not hasattr(self, k):
+                continue
+            if k == "enabled":
+                parsed[k] = _parse_bool(v)
+            elif k in _IMPAIR_BOUNDS:
+                kind, lo, hi = _IMPAIR_BOUNDS[k]
+                parsed[k] = _parse_bounded(v, kind, lo, hi, k)
+        for k, val in parsed.items():
+            setattr(self, k, val)
 
     def state(self) -> dict:
         return {"enabled": self.enabled, "loss_pct": self.loss_pct,

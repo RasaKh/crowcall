@@ -12,6 +12,7 @@ Serves the split-screen demo wrapper on 127.0.0.1:5058.
 from __future__ import annotations
 
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -20,6 +21,7 @@ import time
 from pathlib import Path
 
 from flask import Flask, jsonify, send_from_directory
+from werkzeug.serving import make_server
 
 ROOT = Path(__file__).resolve().parent
 VENDOR = ROOT / "vendor"
@@ -87,16 +89,25 @@ def stop_children() -> None:
 
 def supervisor_loop() -> None:
     with lock:
+        if stop_event.is_set():
+            return
         # Launch hub first so UDP listener is bound before stations announce
         start_child(SPECS[0][0], SPECS[0][1])
-    time.sleep(0.6)
+    if stop_event.wait(0.6):
+        return
     with lock:
         for name, cmd in SPECS[1:]:
+            if stop_event.is_set():
+                break
             start_child(name, cmd)
 
     while not stop_event.wait(2.0):
         with lock:
+            if stop_event.is_set():
+                break
             for name, cmd in SPECS:
+                if stop_event.is_set():
+                    break
                 p = procs.get(name)
                 if p is None or p.poll() is not None:
                     rc = p.returncode if p else None
@@ -121,20 +132,65 @@ def health():
 
 
 def main() -> int:
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_w, False)
+    os.set_blocking(wake_r, False)
+
     def _handle_sig(signum, _frame):
-        print(f"[demo_runner] received signal {signum}, shutting down", flush=True)
-        stop_children()
-        os._exit(0)
+        try:
+            os.write(wake_w, bytes([signum & 0xFF]))
+        except OSError:
+            pass
 
     signal.signal(signal.SIGTERM, _handle_sig)
     signal.signal(signal.SIGINT, _handle_sig)
 
-    t = threading.Thread(target=supervisor_loop, daemon=True)
-    t.start()
+    server = None
+    t_sup = None
+    sig_num = None
     try:
-        app.run(host="127.0.0.1", port=WEB_PORT, threaded=True, use_reloader=False)
+        server = make_server("127.0.0.1", WEB_PORT, app, threaded=True)
+        t_sup = threading.Thread(target=supervisor_loop, daemon=True)
+        t_web = threading.Thread(target=server.serve_forever, daemon=True)
+        t_sup.start()
+        t_web.start()
+
+        while t_web.is_alive():
+            try:
+                readable, _, _ = select.select([wake_r], [], [], 1.0)
+            except InterruptedError:
+                continue
+            if readable:
+                try:
+                    data = os.read(wake_r, 64)
+                except OSError:
+                    data = b""
+                if data:
+                    sig_num = data[0]
+                    break
+    except KeyboardInterrupt:
+        sig_num = signal.SIGINT
     finally:
+        if sig_num is not None:
+            print(f"[demo_runner] received signal {sig_num}, shutting down", flush=True)
+        stop_event.set()
+        if server is not None:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+            try:
+                server.server_close()
+            except Exception:
+                pass
+        if t_sup is not None:
+            t_sup.join(timeout=3.0)
         stop_children()
+        for fd in (wake_r, wake_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     return 0
 
 

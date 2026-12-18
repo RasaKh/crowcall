@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>crowcall</title>
-<script src="socket.io/socket.io.js"></script>
+<script src="static/socket.io.min.js"></script>
 <style>
   :root{
     --chassis:#161e27; --panel:#1e2933; --raised:#26323e;
@@ -283,7 +283,7 @@ if (new URLSearchParams(location.search).get('embed') === '1') {
 const sock = typeof io !== 'undefined' ? io({ path: BASE + '/socket.io' }) : { on(){}, connected: false };
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let CHUNK_S = 1.32, MY_MODE = null, MY_CALL = 'ANON', TRANSPORT = 'hub';
+let CHUNK_S = 1.32, MY_MODE = null, MY_CALL = 'ANON', TRANSPORT = 'hub', IS_DEMO = false;
 let seen = {}, peers = {}, unreadCount = 0;
 
 /* ---------- theme ---------- */
@@ -326,13 +326,20 @@ sock.on('mode_adapted', d=>{
 });
 
 /* ---------- unread & chime ---------- */
+let chimeCtx = null;
 function arrivalChime(){
   try{
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    const o = ctx.createOscillator(), g = ctx.createGain();
+    if (!chimeCtx){
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      chimeCtx = new AC();
+    }
+    if (chimeCtx.state === 'suspended') chimeCtx.resume().catch(()=>{});
+    const o = chimeCtx.createOscillator(), g = chimeCtx.createGain();
     o.frequency.value = 880; g.gain.value = 0.05;
-    o.connect(g); g.connect(ctx.destination);
-    o.start(); o.stop(ctx.currentTime + 0.06);
+    o.connect(g); g.connect(chimeCtx.destination);
+    o.onended = ()=>{ try{ o.disconnect(); g.disconnect(); }catch(_){} };
+    o.start(); o.stop(chimeCtx.currentTime + 0.06);
   }catch(_){}
 }
 document.addEventListener('visibilitychange', ()=>{
@@ -593,7 +600,16 @@ async function start(){
   try { await mic(); }
   catch(e){ $('txnote').textContent = 'Microphone blocked.'; return; }
   chunks = []; recCancelled = false;
-  mr = new MediaRecorder(stream, {mimeType: MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : 'audio/ogg'});
+  const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus', 'audio/ogg'];
+  const mime = (typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function')
+    ? candidates.find(t => MediaRecorder.isTypeSupported(t)) : '';
+  try {
+    mr = mime ? new MediaRecorder(stream, {mimeType: mime}) : new MediaRecorder(stream);
+  } catch(e) {
+    $('mobrec').hidden = false;
+    $('txnote').textContent = 'Browser recorder unsupported — use Phone Mic below.';
+    return;
+  }
   mr.ondataavailable = e => e.data.size && chunks.push(e.data);
   mr.onstop = ()=>{ if (!recCancelled) sendAudio(); };
   mr.start();
@@ -612,10 +628,13 @@ function stop(sendIt=true){
   cancelAnimationFrame(raf); $('lvl').style.width = '0';
 }
 async function sendAudio(){
-  const blob = new Blob(chunks, {type: mr.mimeType});
+  const mt = (mr && mr.mimeType) || '';
+  const blob = new Blob(chunks, mt ? {type: mt} : undefined);
   if (blob.size < 1200){ $('txnote').textContent = 'Too short — hold longer.'; return; }
   $('txnote').textContent = 'Encoding...';
-  const fd = new FormData(); fd.append('audio', blob, 'r.webm');
+  const low = mt.toLowerCase();
+  const fname = low.includes('mp4') ? 'r.m4a' : low.includes('ogg') ? 'r.ogg' : 'r.webm';
+  const fd = new FormData(); fd.append('audio', blob, fname);
   try {
     const r = await fetch(api('/api/send'), {method:'POST', body:fd});
     const j = await r.json();
@@ -737,6 +756,7 @@ $('sendfile').onclick = async ()=>{
 
 /* ---------- callsign & settings ---------- */
 $('mycall').onclick = ()=>{
+  if (IS_DEMO) return;
   const n = prompt('Station callsign / name (max 8 chars):', MY_CALL);
   if (n && n.trim()){
     fetch(api('/api/settings'), {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({call:n.trim()})}).then(()=>refresh());
@@ -747,25 +767,41 @@ function updateSnrLabel(v){
   $('cliff').innerHTML = v < 9.5 ? '<b>below 9.5 dB cliff</b>' : 'margin +' + (v-9.5).toFixed(1) + ' dB';
 }
 function push(extra={}){
+  const body = {
+    auto_repair: $('auto').checked,
+    auto_adapt: $('autoadapt').checked,
+    auto_retry: $('autoretry').checked,
+    mode: $('mode').value || undefined,
+    voice_modem: $('voice').value || undefined,
+    use_vad: $('vad').checked,
+    debug_tone_ms: +$('tonems').value,
+    vox_slack_ms: +$('voxslack').value,
+    tx_gain: +$('txgain').value,
+    impair: {loss_pct:+$('loss').value, snr_db:+$('snr').value, fade_prob:+$('fp').value/100, fade_ms:+$('fl').value},
+  };
+  if (!IS_DEMO){
+    body.repeater = $('repeater').checked;
+    body.pacing = $('pace').checked;
+    body.save = $('save').checked;
+    body.save_modem = $('savemodem').checked;
+  }
+  Object.assign(body, extra);
   return fetch(api('/api/settings'), {method:'POST',
     headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({
-      auto_repair: $('auto').checked,
-      auto_adapt: $('autoadapt').checked,
-      auto_retry: $('autoretry').checked,
-      repeater: $('repeater').checked,
-      pacing: $('pace').checked,
-      mode: $('mode').value || undefined,
-      voice_modem: $('voice').value || undefined,
-      use_vad: $('vad').checked,
-      save: $('save').checked,
-      save_modem: $('savemodem').checked,
-      debug_tone_ms: +$('tonems').value,
-      vox_slack_ms: +$('voxslack').value,
-      tx_gain: +$('txgain').value,
-      impair: {loss_pct:+$('loss').value, snr_db:+$('snr').value, fade_prob:+$('fp').value/100, fade_ms:+$('fl').value},
-      ...extra
-    })}).then(r=>r.json());
+    body: JSON.stringify(body)}).then(r=>r.json());
+}
+['loss', 'snr', 'fp', 'fl', 'tonems', 'voxslack', 'txgain'].forEach(id=>{
+  const el = $(id);
+  el.addEventListener('pointerdown', ()=>{ el.dataset.dragging = '1'; });
+  ['pointerup', 'pointercancel', 'blur', 'change'].forEach(ev=>{
+    el.addEventListener(ev, ()=>{ el.dataset.dragging = ''; });
+  });
+});
+function setSlider(id, val, onApply){
+  const el = $(id);
+  if (document.activeElement === el || el.dataset.dragging === '1') return;
+  el.value = val;
+  if (onApply) onApply(el.value);
 }
 $('loss').oninput = ()=>{ $('lossv').textContent = $('loss').value+'%'; push(); };
 $('snr').oninput = ()=>{ updateSnrLabel(+$('snr').value); push(); };
@@ -794,7 +830,19 @@ $('rxwavinput').onchange = async ()=>{
 
 /* ---------- state & hydration ---------- */
 function applyState(s){
-  if (s.demo){ $('samplebtn').hidden = false; $('save').parentElement.hidden = true; $('savemodem').parentElement.hidden = true; $('arch').hidden = true; }
+  IS_DEMO = Boolean(s.demo);
+  if (IS_DEMO){
+    $('samplebtn').hidden = false;
+    $('save').disabled = true; $('save').parentElement.hidden = true;
+    $('savemodem').disabled = true; $('savemodem').parentElement.hidden = true;
+    $('arch').hidden = true;
+    $('repeater').disabled = true; $('repeater').parentElement.hidden = true;
+    $('pace').disabled = true; $('pace').parentElement.hidden = true;
+    $('chkey').disabled = true; $('chkey').parentElement.hidden = true;
+    $('rxwavinput').disabled = true; $('rxwavinput').parentElement.hidden = true;
+    $('mycall').style.cursor = 'default';
+    $('mycall').title = 'Station callsign (locked in demo mode)';
+  }
   CHUNK_S = s.chunk_speech_s; MY_CALL = s.call; MY_MODE = s.mode; TRANSPORT = s.transport_kind;
   $('mycall').textContent = s.call;
   if (!document.hidden) document.title = 'crowcall · ' + s.call;
@@ -842,15 +890,17 @@ function applyState(s){
   $('snrknob').hidden = s.transport_kind !== 'modem';
   $('cliff').hidden = s.transport_kind !== 'modem';
   $('lossknob').hidden = isModemLike;
-  $('loss').value = s.impair.loss_pct; $('lossv').textContent = s.impair.loss_pct + '%';
+  setSlider('loss', s.impair.loss_pct, v => { $('lossv').textContent = v + '%'; });
   const fp = Math.round((s.impair.fade_prob || 0) * 100);
-  $('fp').value = fp; $('fpv').textContent = fp + '%';
-  $('fl').value = s.impair.fade_ms; $('flv').textContent = (s.impair.fade_ms/1000).toFixed(1)+'s';
-  if (s.transport_kind === 'modem'){ $('snr').value = s.impair.snr_db; updateSnrLabel(s.impair.snr_db); }
+  setSlider('fp', fp, v => { $('fpv').textContent = v + '%'; });
+  setSlider('fl', s.impair.fade_ms, v => { $('flv').textContent = (v/1000).toFixed(1) + 's'; });
+  if (s.transport_kind === 'modem'){
+    setSlider('snr', s.impair.snr_db, v => { updateSnrLabel(+v); });
+  }
 
-  $('tonems').value = s.debug_tone_ms || 120; $('tonemsv').textContent = $('tonems').value + 'ms';
-  $('voxslack').value = s.vox_slack_ms || 60; $('voxslackv').textContent = $('voxslack').value + 'ms';
-  $('txgain').value = s.tx_gain || 1.0; $('txgainv').textContent = (+$('txgain').value).toFixed(2) + 'x';
+  setSlider('tonems', s.debug_tone_ms || 120, v => { $('tonemsv').textContent = v + 'ms'; });
+  setSlider('voxslack', s.vox_slack_ms || 60, v => { $('voxslackv').textContent = v + 'ms'; });
+  setSlider('txgain', s.tx_gain || 1.0, v => { $('txgainv').textContent = (+v).toFixed(2) + 'x'; });
 
   if (s.link && s.link.vu){
     const v = s.link.vu;
@@ -875,7 +925,7 @@ function hydrateHistory(){
       el.querySelector('.meta').textContent = `msg ${m.msg_id||'?'} · ${m.kind||'voice'} · ${m.chunks||m.total||1} chunks`;
       tape(el, m.strip || Array(m.chunks || m.total || 1).fill('ok'));
       if ((rec.have || []).includes('speech.wav')){
-        el.querySelector('.player').innerHTML = `<audio controls preload="none" src="/api/recordings/${encodeURIComponent(rec.id)}/file/speech.wav"></audio>`;
+        el.querySelector('.player').innerHTML = `<audio controls preload="none" src="${api('/api/recordings/' + encodeURIComponent(rec.id) + '/file/speech.wav')}"></audio>`;
       }
       saved(el, rec.id, m.kind, m.file_name);
     });

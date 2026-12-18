@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import heapq
 import itertools
+import math
 import queue
 import random
 import socket
@@ -101,6 +102,38 @@ STREAM_TTL = 6.0
 MAX_STREAMS = 64
 
 
+_CHANNEL_BOUNDS = {
+    "snr_db": ("float", -20.0, 60.0),
+    "fade_prob": ("float", 0.0, 1.0),
+    "fade_ms": ("int", 0, 30000),
+    "delay_ms": ("int", 0, 5000),
+}
+
+
+def _parse_bool(v) -> bool:
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and v in (0, 1):
+        return bool(v)
+    if isinstance(v, str) and v.strip().lower() in ("true", "false"):
+        return v.strip().lower() == "true"
+    raise ValueError("expected boolean")
+
+
+def _parse_bounded(v, kind: str, lo, hi, name: str):
+    if isinstance(v, bool):
+        raise ValueError(f"{name} must be numeric")
+    try:
+        f = float(v)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be numeric") from exc
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be finite")
+    if kind == "int":
+        return max(lo, min(hi, int(round(f))))
+    return max(lo, min(hi, f))
+
+
 class Channel:
     """Audio-domain impairments. SNR is real dB, in-band."""
 
@@ -123,15 +156,17 @@ class Channel:
         self._lock = threading.Lock()
 
     def update(self, **kw):
+        parsed = {}
         for k, v in kw.items():
             if k.startswith("_") or not hasattr(self, k):
                 continue
-            cur = getattr(self, k)
-            try:
-                setattr(self, k, bool(v) if isinstance(cur, bool)
-                        else type(cur)(v))
-            except (TypeError, ValueError):
-                pass
+            if k == "enabled":
+                parsed[k] = _parse_bool(v)
+            elif k in _CHANNEL_BOUNDS:
+                kind, lo, hi = _CHANNEL_BOUNDS[k]
+                parsed[k] = _parse_bounded(v, kind, lo, hi, k)
+        for k, val in parsed.items():
+            setattr(self, k, val)
 
     def state(self):
         return {"enabled": self.enabled, "snr_db": self.snr_db,
@@ -168,14 +203,15 @@ class Channel:
         import numpy as np
         if not self.enabled:
             return samples, None
-        snr = self.snr_db
+        raw_snr = float(self.snr_db)
+        snr = max(-20.0, min(60.0, raw_snr)) if math.isfinite(raw_snr) else 20.0
         x = np.asarray(samples, dtype="float64")
         sig = float((x ** 2).mean())
         if sig <= 0:
             return samples, snr
         nyq = rate / 2.0
         band = max(1.0, min(BAND_HI, nyq) - BAND_LO)
-        noise_pow = (sig / (10 ** (snr / 10.0))) * (nyq / band)
+        noise_pow = (sig / (10.0 ** (snr / 10.0))) * (nyq / band)
         noise = np.random.default_rng().standard_normal(len(x)) * noise_pow ** 0.5
         return (x + noise).astype("float32"), snr
 

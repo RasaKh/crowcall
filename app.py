@@ -19,14 +19,20 @@ repair protocol you cannot debug.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import random
 import threading
 import time
 import re
+from urllib.parse import urlparse
 
 from flask import Flask, jsonify, request, send_from_directory
 from flask_socketio import SocketIO
+try:
+    from werkzeug.middleware.proxy_fix import ProxyFix
+except ImportError:
+    ProxyFix = None
 
 import queue
 
@@ -56,7 +62,23 @@ MAX_ROUNDS = 3           # floor; data transfers get more
 app = Flask(__name__, static_folder="static")
 app.config["SECRET_KEY"] = os.urandom(16).hex()
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
-sio = SocketIO(app, async_mode="threading", cors_allowed_origins="*")
+sio = SocketIO(app, async_mode="threading")
+if ProxyFix is not None and hasattr(app, "wsgi_app"):
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1)
+
+@app.before_request
+def enforce_same_origin():
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        sec_site = request.headers.get("Sec-Fetch-Site", "")
+        if sec_site and sec_site not in ("same-origin", "none"):
+            return jsonify({"error": "cross-origin request rejected"}), 403
+        origin = request.headers.get("Origin")
+        if origin:
+            if urlparse(origin).netloc != request.host:
+                return jsonify({"error": "cross-origin request rejected"}), 403
+        elif not sec_site and request.headers.get("Referer"):
+            if urlparse(request.headers["Referer"]).netloc != request.host:
+                return jsonify({"error": "cross-origin request rejected"}), 403
 
 DEMO_MODE = False
 DEMO_MAX_AUDIO_BYTES = 512 * 1024
@@ -67,14 +89,29 @@ SAMPLE_VOICE_PATH = os.path.join(
 )
 
 
+ALLOWED_AUDIO_EXTS = (".wav", ".mp4", ".m4a", ".aac", ".mp3", ".ogg", ".webm")
+
+
 def _bool(value):
     if isinstance(value, bool):
         return value
-    if isinstance(value, (int, float)) and value in (0, 1):
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value in (0, 1):
         return bool(value)
     if isinstance(value, str) and value.lower() in ("true", "false"):
         return value.lower() == "true"
     raise ValueError("expected boolean")
+
+
+def _finite_float(value, name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be numeric")
+    try:
+        f = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be numeric") from exc
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be finite")
+    return f
 
 
 class Station:
@@ -115,6 +152,7 @@ class Station:
         self.files: dict[str, tuple[str, bytes, bool]] = {}
         self.pending: dict[str, dict] = {}
         self._repeated: set[tuple[int, int]] = set()
+        self._repeat_outbox: dict[tuple[int, int], dict] = {}
         self.health = P.LinkHealthTracker()
         self.lock = threading.RLock()
         self._stop = threading.Event()
@@ -362,13 +400,30 @@ class Station:
 
     # -- outbound ---------------------------------------------------------
 
+    def _alloc_msg_id(self) -> int:
+        with self.lock:
+            for _ in range(16):
+                mid = random.randint(1, 0xFFFF)
+                if mid not in self.outbox:
+                    return mid
+            return random.randint(1, 0xFFFF)
+
+    def _find_tx_record_unlocked(self, msg_id: int):
+        rec = self.outbox.get(msg_id)
+        if rec is not None:
+            return rec
+        matches = [v for k, v in self._repeat_outbox.items() if k[1] == msg_id]
+        if matches:
+            return max(matches, key=lambda v: v.get("at", 0.0))
+        return None
+
     def send_recording(self, blob, suffix):
         enc = codec.encode_message(blob, suffix, self.mode,
                                    use_vad=self.use_vad)
         c2, secs, cstats = enc.c2, enc.seconds, enc.stats
         mm = M.for_voice(self.voice_modem)
         chunks = P.chunkify(c2, self.mode, mm)
-        msg_id = random.getrandbits(16)
+        msg_id = self._alloc_msg_id()
         g0 = P.geom_for(self.mode, mm)
         self.archive.begin("tx", msg_id, self.call, self.mode, g0,
                            chunks=len(chunks), transport=self.transport_kind,
@@ -409,7 +464,7 @@ class Station:
             if M.INDEX_OF.get(mm.name, 99) > M.INDEX_OF.get(cap_name, 99):
                 mm = M.BY_NAME[cap_name]
         chunks = P.chunkify_data(stream, mm)
-        msg_id = random.getrandbits(16)
+        msg_id = self._alloc_msg_id()
         with self.lock:
             self.outbox[msg_id] = {"chunks": chunks, "mode": self.mode,
                                    "kind": kind, "at": time.time(),
@@ -445,14 +500,15 @@ class Station:
                          daemon=True).start()
         return msg_id, len(chunks), est, info
 
-    def _transmit(self, msg_id, order, repair=False):
+    def _transmit(self, msg_id, order, repair=False, rec=None):
         """Serialize multi-chunk on-air passes while allowing control bursts between chunks."""
         try:
             with self._data_tx_lock:
-                return self._transmit_unlocked(msg_id, order, repair)
+                return self._transmit_unlocked(msg_id, order, repair, rec=rec)
         except Exception as exc:  # noqa: BLE001
             with self.lock:
-                rec = self.outbox.get(msg_id)
+                if rec is None:
+                    rec = self.outbox.get(msg_id)
                 if rec:
                     rec["state"] = "FAILED"
                     rec["error"] = str(exc)[:240]
@@ -460,17 +516,20 @@ class Station:
                                         "msg_id": f"{msg_id:04x}",
                                         "error": str(exc)[:240]})
 
-    def _transmit_unlocked(self, msg_id, order, repair=False):
+    def _transmit_unlocked(self, msg_id, order, repair=False, rec=None):
         with self.lock:
-            rec = self.outbox.get(msg_id)
+            if rec is None:
+                rec = self.outbox.get(msg_id)
         if not rec:
             return
         with self.lock:
             rec["state"] = "REPAIRING" if repair else "TRANSMITTING"
             rec["last_progress"] = time.time()
             
-        # CSMA/CA: Ensure channel is completely clear before firing
-        self._wait_for_clear_channel()
+        # CSMA/CA: Hold off unrequested transmissions on paced/radio channels until
+        # clear; solicited repair replies (and --no-pacing loops) transmit immediately.
+        if not repair and (self.pacing or self.transport_kind == "soundcard"):
+            self._wait_for_clear_channel()
             
         total = len(rec["chunks"])
         rec_kind = rec.get("kind", P.KIND_VOICE)
@@ -503,24 +562,36 @@ class Station:
                 rec["next_retry_at"] = None
             return
         if not repair:
-            record_name = self.archive.finish(
-                "tx", msg_id, callsign=self.call, sent_chunks=len(order),
-                interleave_order=order)
-            sio.emit("tx_done", {
-                "msg_id": f"{msg_id:04x}", "repair": repair, "record": record_name,
-                "kind": P.KIND_NAMES.get(rec_kind, "voice"),
-                "name": self.outbox.get(msg_id, {}).get("name"),
-            })
-            with self.lock:
-                if rec.get("state") != "CONFIRMED":
-                    rec["state"] = "SENT_UNCONFIRMED"
-                    rec["tx_attempts"] = rec.get("tx_attempts", 0) + 1
-                    if not rec.get("peer_heard"):
-                        rec["next_retry_at"] = time.time() + max(25.0, len(order) * mm.air_s + 20.0)
+            if rec.get("is_repeat"):
+                sio.emit("tx_done", {
+                    "msg_id": f"{msg_id:04x}", "repair": False, "repeat": True,
+                    "kind": P.KIND_NAMES.get(rec_kind, "voice"),
+                })
+                with self.lock:
+                    rec["state"] = "REPEATED"
+                    rec["next_retry_at"] = None
+            else:
+                record_name = self.archive.finish(
+                    "tx", msg_id, callsign=self.call, sent_chunks=len(order),
+                    interleave_order=order)
+                sio.emit("tx_done", {
+                    "msg_id": f"{msg_id:04x}", "repair": repair, "record": record_name,
+                    "kind": P.KIND_NAMES.get(rec_kind, "voice"),
+                    "name": self.outbox.get(msg_id, {}).get("name"),
+                })
+                with self.lock:
+                    if rec.get("state") != "CONFIRMED":
+                        rec["state"] = "SENT_UNCONFIRMED"
+                        rec["tx_attempts"] = rec.get("tx_attempts", 0) + 1
+                        if not rec.get("peer_heard"):
+                            rec["next_retry_at"] = time.time() + max(25.0, len(order) * mm.air_s + 20.0)
         else:
             sio.emit("tx_done", {"msg_id": f"{msg_id:04x}", "repair": repair})
             with self.lock:
-                if rec.get("state") != "CONFIRMED":
+                if rec.get("is_repeat"):
+                    rec["state"] = "REPEATED"
+                    rec["next_retry_at"] = None
+                elif rec.get("state") != "CONFIRMED":
                     rec["state"] = "SENT_UNCONFIRMED"
 
     def _beacon(self):
@@ -568,6 +639,7 @@ class Station:
             with self.lock:
                 for rec in self.outbox.values():
                     if (rec.get("state") == "SENT_UNCONFIRMED"
+                            and not rec.get("is_repeat")
                             and not rec.get("peer_heard")
                             and now - rec.get("last_progress", 0) > 10.0):
                         cur_next = rec.get("next_retry_at")
@@ -681,7 +753,7 @@ class Station:
         if target is not None and target != P.station_id(self.call):
             return
         with self.lock:
-            rec = self.outbox.get(m["msg_id"])
+            rec = self._find_tx_record_unlocked(m["msg_id"])
             if rec:
                 rec["peer_heard"] = True
                 rec["next_retry_at"] = None
@@ -706,11 +778,12 @@ class Station:
                 "air_s": round(P.air_seconds(len(want), rec.get("modem")), 1),
                 "key": key, "requester": m["station"]}
         if self.auto_repair:
-            self.answer_repair(key, True, _info=info)
+            self.answer_repair(key, True, _info={**info, "rec": rec})
         else:
             with self.lock:
                 self.pending[key] = {"msg_id": m["msg_id"], "want": want,
-                                     "at": time.time(), "requester": m["station"]}
+                                     "at": time.time(), "requester": m["station"],
+                                     "rec": rec}
             sio.emit("repair_request", info)
 
     def answer_repair(self, key, agree, _info=None):
@@ -720,10 +793,15 @@ class Station:
         if _info is not None:
             msg_id = int(_info["msg_id"], 16)
             want = _info["want"]
+            rec = _info.get("rec")
         elif pend:
             msg_id, want = pend["msg_id"], pend["want"]
+            rec = pend.get("rec")
         else:
             return False
+        if rec is None:
+            with self.lock:
+                rec = self._find_tx_record_unlocked(msg_id)
         if agree:
             self._send(
                 P.pack(P.T_RACK, self.call, msg_id, modem_mode=M.CONTROL,
@@ -731,7 +809,8 @@ class Station:
             sio.emit("repair_answer", {"msg_id": f"{msg_id:04x}",
                                        "agree": True, "count": len(want)})
             threading.Thread(target=self._transmit,
-                             args=(msg_id, want, True), daemon=True).start()
+                             args=(msg_id, want, True),
+                             kwargs={"rec": rec}, daemon=True).start()
         else:
             self._send(
                 P.pack(P.T_RNAK, self.call, msg_id, modem_mode=M.CONTROL,
@@ -797,16 +876,17 @@ class Station:
     def _reap(self):
         now = time.time()
         with self.lock:
-            for mid in [k for k, v in self.outbox.items()
-                        if (v.get("state") not in ("TRANSMITTING", "REPAIRING")
-                            and now - v.get("last_progress", v["at"]) > OUTBOX_TTL)]:
-                del self.outbox[mid]
-            while len(self.outbox) > OUTBOX_MAX:
-                candidates = [k for k, v in self.outbox.items()
-                              if v.get("state") not in ("TRANSMITTING", "REPAIRING")]
-                if not candidates:
-                    break
-                del self.outbox[candidates[0]]
+            for store in (self.outbox, self._repeat_outbox):
+                for mid in [k for k, v in store.items()
+                            if (v.get("state") not in ("TRANSMITTING", "REPAIRING")
+                                and now - v.get("last_progress", v["at"]) > OUTBOX_TTL)]:
+                    del store[mid]
+                while len(store) > OUTBOX_MAX:
+                    candidates = [k for k, v in store.items()
+                                  if v.get("state") not in ("TRANSMITTING", "REPAIRING")]
+                    if not candidates:
+                        break
+                    del store[candidates[0]]
             for k in [k for k, a in self.inbox.items()
                       if a.finalised and now - a.last_rx > INBOX_TTL]:
                 del self.inbox[k]
@@ -846,6 +926,7 @@ class Station:
         # Auto-retry unconfirmed outbound messages (Fire-and-Forget spool)
         for mid, rec in out_items:
             if (self.auto_retry and rec.get("state") == "SENT_UNCONFIRMED"
+                    and not rec.get("is_repeat")
                     and not rec.get("peer_heard") and not rec.get("aborted")):
                 nxt = rec.get("next_retry_at")
                 attempts = rec.get("tx_attempts", 1)
@@ -941,7 +1022,7 @@ class Station:
                             self._repeated.pop()
                         self._repeated.add(rep_key)
                         chunks_list = [asm.chunks[i] for i in range(asm.total)]
-                        self.outbox[asm.msg_id] = {
+                        rep_rec = {
                             "chunks": chunks_list,
                             "mode": asm.mode,
                             "kind": asm.kind,
@@ -953,13 +1034,16 @@ class Station:
                             "speech_s": round(asm.total * asm.geom.speech_s, 2),
                             "state": "REPEATING",
                             "last_progress": time.time(),
+                            "is_repeat": True,
+                            "next_retry_at": None,
                         }
+                        self._repeat_outbox[rep_key] = rep_rec
                 if not already:
                     order = (P.interleave_order(asm.total)
                              if asm.kind == P.KIND_VOICE else P.data_order(asm.total))
                     def _delayed_repeat():
                         if not self._stop.wait(random.uniform(2.5, 4.0)):
-                            self._transmit(asm.msg_id, order, repair=False)
+                            self._transmit(asm.msg_id, order, repair=False, rec=rep_rec)
                     threading.Thread(target=_delayed_repeat, daemon=True).start()
 
     def _finalise_voice(self, asm, degraded):
@@ -1130,7 +1214,7 @@ def api_send():
         return jsonify({"error": "recording too large for public demo (max 512 KB)"}), 413
     ext = os.path.splitext(f.filename or "")[1].lower()
     mt = (f.mimetype or "").lower()
-    if ext in (".wav", ".mp4", ".m4a", ".aac", ".mp3", ".ogg", ".webm"):
+    if ext in ALLOWED_AUDIO_EXTS:
         suffix = ext
     elif "wav" in mt:
         suffix = ".wav"
@@ -1190,8 +1274,15 @@ def api_estimate():
         if DEMO_MODE and len(data) > DEMO_MAX_FILE_BYTES:
             return jsonify({"error": f"demo file limit is {DEMO_MAX_FILE_BYTES // 1024} KB"}), 413
     else:
-        d = request.json or {}
-        data = (d.get("text") or "").encode("utf-8")
+        d = request.get_json(silent=True)
+        if not isinstance(d, dict):
+            return jsonify({"error": "JSON object required"}), 400
+        raw_text = d.get("text")
+        if raw_text is None:
+            raw_text = ""
+        elif not isinstance(raw_text, str):
+            return jsonify({"error": "text must be a string"}), 400
+        data = raw_text.encode("utf-8")
         name, kind = "", P.KIND_TEXT
         if DEMO_MODE and len(data) > DEMO_MAX_TEXT_BYTES:
             return jsonify({"error": f"demo text limit is {DEMO_MAX_TEXT_BYTES} bytes"}), 413
@@ -1211,7 +1302,15 @@ def api_estimate():
 
 @app.route("/api/text", methods=["POST"])
 def api_text():
-    text = ((request.json or {}).get("text") or "").strip()
+    d = request.get_json(silent=True)
+    if not isinstance(d, dict):
+        return jsonify({"error": "JSON object required"}), 400
+    raw_text = d.get("text")
+    if raw_text is None:
+        raw_text = ""
+    elif not isinstance(raw_text, str):
+        return jsonify({"error": "text must be a string"}), 400
+    text = raw_text.strip()
     if not text:
         return jsonify({"error": "no text"}), 400
     raw = text.encode("utf-8")
@@ -1298,7 +1397,10 @@ def api_audio(mid):
 
 @app.route("/api/repair/<key>", methods=["POST"])
 def api_repair(key):
-    agree = bool((request.json or {}).get("agree"))
+    d = request.get_json(silent=True)
+    if not isinstance(d, dict):
+        return jsonify({"error": "JSON object required"}), 400
+    agree = bool(d.get("agree"))
     return jsonify({"ok": ST.answer_repair(key, agree)})
 
 
@@ -1428,10 +1530,13 @@ def api_tx_wav(mid):
 
 @app.route("/api/rx_wav", methods=["POST"])
 def api_rx_wav():
+    if DEMO_MODE:
+        return jsonify({"error": "disabled in demo mode"}), 403
     f = request.files.get("audio")
     if not f:
         return jsonify({"error": "no audio"}), 400
-    ext = os.path.splitext(f.filename or "")[1].lower() or ".wav"
+    raw_ext = os.path.splitext(f.filename or "")[1].lower()
+    ext = raw_ext if raw_ext in ALLOWED_AUDIO_EXTS else ".wav"
     try:
         pcm = codec.recording_to_pcm(f.read(), suffix=ext, rate=MODEM.RATE)
     except codec.CodecError as exc:
@@ -1451,58 +1556,110 @@ def api_rx_wav():
 
 @app.route("/api/settings", methods=["POST"])
 def api_settings():
-    d = request.json or {}
+    d = request.get_json(silent=True)
+    if not isinstance(d, dict):
+        return jsonify({"error": "JSON object required"}), 400
     try:
+        if DEMO_MODE:
+            if "channel_key" in d:
+                return jsonify({"error": "setting disabled in demo mode"}), 403
+            if "call" in d:
+                req_call = re.sub(r"[^A-Z0-9_-]", "", str(d["call"]).upper())[:8]
+                if req_call != ST.call:
+                    return jsonify({"error": "setting disabled in demo mode"}), 403
+            if "save" in d and _bool(d["save"]):
+                return jsonify({"error": "setting disabled in demo mode"}), 403
+            if "save_modem" in d and _bool(d["save_modem"]):
+                return jsonify({"error": "setting disabled in demo mode"}), 403
+            if "render_modem" in d and _bool(d["render_modem"]):
+                return jsonify({"error": "setting disabled in demo mode"}), 403
+            if "repeater" in d and _bool(d["repeater"]) != ST.repeater:
+                return jsonify({"error": "setting disabled in demo mode"}), 403
+            if "pacing" in d and _bool(d["pacing"]) != ST.pacing:
+                return jsonify({"error": "setting disabled in demo mode"}), 403
+
+        new_call = None
         if "call" in d:
             new_call = re.sub(r"[^A-Z0-9_-]", "", str(d["call"]).upper())[:8]
-            if new_call:
-                ST.call = new_call
-                if ST.modem:
-                    ST.modem.callsign = new_call
-        if "auto_repair" in d:
-            ST.auto_repair = _bool(d["auto_repair"])
-        if "auto_adapt" in d:
-            ST.auto_adapt = _bool(d["auto_adapt"])
-        if "auto_retry" in d:
-            ST.auto_retry = _bool(d["auto_retry"])
-        if "repeater" in d:
-            ST.repeater = _bool(d["repeater"])
-        if "channel_key" in d:
-            P.set_channel_key(str(d["channel_key"] or "").strip() or None)
-        if "pacing" in d:
-            ST.pacing = _bool(d["pacing"])
+        auto_repair_val = _bool(d["auto_repair"]) if "auto_repair" in d else None
+        auto_adapt_val = _bool(d["auto_adapt"]) if "auto_adapt" in d else None
+        auto_retry_val = _bool(d["auto_retry"]) if "auto_retry" in d else None
+        repeater_val = _bool(d["repeater"]) if "repeater" in d else None
+        pacing_val = _bool(d["pacing"]) if "pacing" in d else None
+        use_vad_val = _bool(d["use_vad"]) if "use_vad" in d else None
+        save_val = _bool(d["save"]) if "save" in d else None
+        save_modem_val = _bool(d["save_modem"]) if "save_modem" in d else None
+        render_modem_val = _bool(d["render_modem"]) if "render_modem" in d else None
+
+        if "impair" in d and not isinstance(d["impair"], dict):
+            raise ValueError("impair must be an object")
+
+        has_tone_hz = "debug_tone_hz" in d
+        tone_hz_val = None
+        if has_tone_hz:
+            raw_hz = d["debug_tone_hz"]
+            if isinstance(raw_hz, bool):
+                raise ValueError("debug_tone_hz must be numeric")
+            hz = 0.0 if raw_hz in (None, "") else _finite_float(raw_hz, "debug_tone_hz")
+            if hz > 0 and not (20.0 <= hz <= MODEM.RATE / 2.0 - 20.0):
+                raise ValueError("debug_tone_hz out of range")
+            tone_hz_val = None if hz <= 0 else hz
+
+        tone_ms_val = (max(40, min(500, int(round(_finite_float(d["debug_tone_ms"], "debug_tone_ms")))))
+                       if "debug_tone_ms" in d else None)
+        slack_ms_val = (max(20, min(250, int(round(_finite_float(d["vox_slack_ms"], "vox_slack_ms")))))
+                        if "vox_slack_ms" in d else None)
+        tx_gain_val = (max(0.1, min(2.0, _finite_float(d["tx_gain"], "tx_gain")))
+                       if "tx_gain" in d else None)
+
         if "impair" in d:
-            if not isinstance(d["impair"], dict):
-                raise ValueError("impair must be an object")
             ST.tx.impair.update(**d["impair"])
-        if d.get("mode") in P.MODES:
-            ST.mode = d["mode"]
-        if "use_vad" in d:
-            ST.use_vad = _bool(d["use_vad"])
-        if d.get("voice_modem") in M.VOICE_CHOICES:
-            ST.voice_modem = d["voice_modem"]
-        if "debug_tone_hz" in d:
-            hz = float(d["debug_tone_hz"] or 0.0)
-            ST.debug_tone_hz = None if hz <= 0 else hz
-            if hasattr(ST.tx, "debug_tone_hz"):
-                ST.tx.debug_tone_hz = ST.debug_tone_hz
-        if "debug_tone_ms" in d:
-            ST.debug_tone_ms = max(40, min(500, int(d["debug_tone_ms"])))
-            if hasattr(ST.tx, "debug_tone_s"):
-                ST.tx.debug_tone_s = ST.debug_tone_ms / 1000.0
-        if "vox_slack_ms" in d:
-            ST.vox_slack_ms = max(20, min(250, int(d["vox_slack_ms"])))
-        if "tx_gain" in d and hasattr(ST.tx, "tx_gain"):
-            ST.tx.tx_gain = max(0.1, min(2.0, float(d["tx_gain"])))
-        if "save" in d:
-            ST.archive.save = _bool(d["save"])
-        if "save_modem" in d:
-            ST.archive.save_modem = _bool(d["save_modem"])
-        if "render_modem" in d:
-            ST.render_modem = _bool(d["render_modem"])
-            ST.render_error = None
     except (TypeError, ValueError) as exc:
         return jsonify({"error": str(exc)}), 400
+
+    if not DEMO_MODE:
+        if new_call:
+            ST.call = new_call
+            if ST.modem:
+                ST.modem.callsign = new_call
+        if repeater_val is not None:
+            ST.repeater = repeater_val
+        if "channel_key" in d:
+            P.set_channel_key(str(d["channel_key"] or "").strip() or None)
+        if pacing_val is not None:
+            ST.pacing = pacing_val
+        if save_val is not None:
+            ST.archive.save = save_val
+        if save_modem_val is not None:
+            ST.archive.save_modem = save_modem_val
+        if render_modem_val is not None:
+            ST.render_modem = render_modem_val
+            ST.render_error = None
+
+    if auto_repair_val is not None:
+        ST.auto_repair = auto_repair_val
+    if auto_adapt_val is not None:
+        ST.auto_adapt = auto_adapt_val
+    if auto_retry_val is not None:
+        ST.auto_retry = auto_retry_val
+    if d.get("mode") in P.MODES:
+        ST.mode = d["mode"]
+    if use_vad_val is not None:
+        ST.use_vad = use_vad_val
+    if d.get("voice_modem") in M.VOICE_CHOICES:
+        ST.voice_modem = d["voice_modem"]
+    if has_tone_hz:
+        ST.debug_tone_hz = tone_hz_val
+        if hasattr(ST.tx, "debug_tone_hz"):
+            ST.tx.debug_tone_hz = ST.debug_tone_hz
+    if tone_ms_val is not None:
+        ST.debug_tone_ms = tone_ms_val
+        if hasattr(ST.tx, "debug_tone_s"):
+            ST.tx.debug_tone_s = ST.debug_tone_ms / 1000.0
+    if slack_ms_val is not None:
+        ST.vox_slack_ms = slack_ms_val
+    if tx_gain_val is not None and hasattr(ST.tx, "tx_gain"):
+        ST.tx.tx_gain = tx_gain_val
     ST.config_store.save(ST.settings_snapshot())
     return jsonify({"call": ST.call, "auto_repair": ST.auto_repair,
                     "auto_adapt": ST.auto_adapt, "auto_retry": ST.auto_retry,
